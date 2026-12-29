@@ -651,7 +651,61 @@ Surprisingly, NVIDIA's runtime (`nvidia-container-runtime`) tries to do OCI spec
 
 ### 2.3. Vulnerability
 
-This part is pending a response from the NVIDIA Security Team. I will publish the details once the issue has been fixed.
+By running `execsnoop-bpfcc`, you can clearly see the execution flow of starting a container, including the hook order.
+
+``` bash
+sudo execsnoop-bpfcc -t -q
+```
+
+In my environment, the following commands are executed as hooks.
+
+``` bash
+/usr/bin/nvidia-container-runtime-hook prestart
+/usr/bin/nvidia-cdi-hook create-symlinks
+/usr/bin/nvidia-cdi-hook create-symlinks
+/usr/bin/nvidia-cdi-hook enable-cuda-compat
+/usr/bin/nvidia-cdi-hook update-ldcache
+/usr/bin/nvidia-cdi-hook disable-device-node-modification
+/usr/bin/nvidia-cdi-hook create-symlinks
+```
+
+Since these hooks are all registered as `createContainer` hooks, these commands are executed with **full capabilities** inside the new namespaces, and some filesystems and devices are **mounted as writable**! To find a bug, my strategy is **reviewing all handlers** and **focusing on file access operations**.
+
+The corresponding handlers are easy to find — just grepping the string. The handler of the command `"update-ldcache"` is `UpdateLDCache()`, and it calls `createMuslPathFileIfRequired()` [1] to check musl things.
+
+``` go
+// internal/ldconfig/ldconfig.go
+func (l *Ldconfig) UpdateLDCache() error {
+    // [...]
+    if err := createMuslPathFileIfRequired(append(filteredDirectories, systemSearchPaths...)...); err != nil { // [1]
+        // [...]
+    }
+    // [...]
+}
+```
+
+When `createMuslPathFileIfRequired()` detects that the container requires the musl environment, it writes several built-in directory strings to the `pathFileName` [2], which points to `/etc/ld-musl-x86_64.path` in an amd64 environment [3].
+
+``` go
+// internal/ldconfig/ldconfig.go
+func createMuslPathFileIfRequired(dirs ...string) error {
+    // [...]
+    var pathFileName string
+    switch runtime.GOARCH {
+    case "amd64":
+        pathFileName = "/etc/ld-musl-x86_64.path" // [3]
+    // [...]
+    }
+
+    pathFile, err := os.OpenFile(pathFileName, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0644)
+    // [...]
+    return outputListToFile(pathFile, dirs...) // [2]
+}
+```
+
+However, since `os.OpenFile()` has no `O_NOFOLLOW` flag, an attacker can **replace `/etc/ld-musl-x86_64.path` with a symlink pointing to any absolute path, achieving arbitrary file write**, including files inside `/proc/sys/kernel/*`.
+
+Unfortunately, the content written into the file is not fully controlled, so we cannot leverage it to escalate our privileges or escape the container 😢.
 
 ## 3. Summary
 
